@@ -5,8 +5,9 @@ Jälgib seitset korvpalli(ga seotud) podcasti ja postitab uued episoodid
 Discordi, kõik läbi ÜHE webhooki. Iga allikas eristub Discordis oma
 "username" JA "avatar_url" (oma logo) kaudu.
 
-Postitusse läheb ainult PEALKIRI (+ link) - kirjeldus/body text on
-teadlikult eemaldatud, et Discordi kaart oleks lühike ja selge.
+Postitusse läheb PEALKIRI (+ link) ja lühike KIRJELDUS (kuni
+DESC_MAX_CHARS märki), millest on välja puhastatud lingid, hashtag'id,
+sponsorid jm. Kui midagi alles ei jää, postitatakse ainult pealkiri.
 
 Allikad:
   1. Unibet Stuudio   - anchor.fm RSS, filtreeritud "#Korvpall" sildi järgi
@@ -33,9 +34,11 @@ Setup
 3. Käivita: python podcastid_to_discord.py
 """
 
+import html
 import os
 import re
 import json
+import textwrap
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -87,10 +90,31 @@ MAX_NEW_PER_RUN = 1
 # Kui kuupäeva ei õnnestu kindlaks teha, postitatakse nagu varem.
 MAX_AGE_HOURS = 48
 
+# Kirjelduse maksimaalne pikkus Discordi kaardil.
+DESC_MAX_CHARS = 250
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 DELFI_ARTICLE_LINK_RE = re.compile(r"/(?:artikkel|video)/\d{6,}")
+
+HTML_BREAK_RE = re.compile(r"<br\s*/?>|</(?:p|div|li|h\d)>", re.IGNORECASE)
+# Kõik alates sellest kohast lõigatakse ära (sponsorite plokk teksti lõpus).
+DESC_CUT_RE = re.compile(r"(?:podcasti|saate) sponsor.*", re.IGNORECASE | re.DOTALL)
+# Need jupid eemaldatakse lause seest: emojid, hashtag'id, ajatemplid, "X ESITLEB:".
+DESC_REMOVE_RE = re.compile(
+    r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]"
+    r"|#[^\W\d]\w*"
+    r"|\(\d{1,2}(?::\d{2}){1,2}\s*(?:min)?\)"
+    r"|\b\w+ ESITLEB:?"
+)
+# Laused, mida üldse ei näidata: lingid, kontaktid, reklaam, üleskutsed.
+DESC_SKIP_RE = re.compile(
+    r"https?://|www\.|\S+@\S+|^saatejuhid|küsimusi ootame"
+    r"|(?:saadet|podcasti) toeta|telli kanal|head kuulamist"
+    r"|ilma filtrita|otse platsilt",
+    re.IGNORECASE,
+)
 
 
 # ----------------------------------------------------------------------
@@ -134,6 +158,24 @@ def clean_description(raw):
     if not raw:
         return ""
     return HTML_TAG_RE.sub("", raw).strip()
+
+
+def short_description(raw, title):
+    """Puhastab kirjelduse ja lühendab selle DESC_MAX_CHARS märgini.
+    Tagastab tühja stringi, kui sisukat teksti alles ei jää."""
+    text = HTML_TAG_RE.sub("", HTML_BREAK_RE.sub("\n", raw or ""))
+    text = html.unescape(text).replace("\xa0", " ").strip()
+    if text.lower().startswith(title.lower()):
+        text = text[len(title):]
+    text = DESC_REMOVE_RE.sub("", DESC_CUT_RE.sub("", text))
+
+    kept = []
+    for line in text.splitlines():
+        for sentence in re.split(r"(?<=[.!?])\s+", line.strip()):
+            sentence = re.sub(r"\s+([.,])", r"\1", sentence).strip()
+            if re.search(r"\w", sentence) and not DESC_SKIP_RE.search(sentence):
+                kept.append(sentence)
+    return textwrap.shorten(" ".join(kept), DESC_MAX_CHARS, placeholder="…")
 
 
 def fetch_url(url, accept_header=None):
@@ -189,6 +231,8 @@ def post_to_discord(item, username, color):
         "url": item.get("link", ""),
         "color": color,
     }
+    if item.get("description"):
+        embed["description"] = item["description"]
     footer_text = username
     if item.get("date"):
         footer_text += f" | {item['date']}"
@@ -240,6 +284,7 @@ def fetch_rss_items(feed_url, filter_func=None, debug=True):
             "id": item_id,
             "title": title,
             "link": entry.get("link", ""),
+            "description": short_description(raw_summary, title),
             "date": strip_timezone(entry.get("published", "")),
             "dt": dt,
         })
@@ -336,18 +381,23 @@ def _format_iso_date(raw):
     return dt.strftime("%a, %d %b %Y %H:%M:%S")
 
 
-def fetch_article_date(url):
-    """Loeb Delfi artikli enda lehelt avaldamise kuupäeva. Tagastab
-    (kuvatav_tekst, datetime) või (None, None)."""
+def fetch_article_meta(url, title):
+    """Loeb Delfi artikli enda lehelt avaldamise kuupäeva ja kirjelduse.
+    Tagastab (kuvatav_tekst, datetime, kirjeldus)."""
     try:
         resp = requests.get(url, headers=REQUEST_HEADERS, timeout=15)
         if resp.status_code != 200:
-            print(f"    ! Kuupäeva laadimine ebaõnnestus ({resp.status_code}): {url}")
-            return None, None
+            print(f"    ! Artikli laadimine ebaõnnestus ({resp.status_code}): {url}")
+            return None, None, ""
         soup = BeautifulSoup(resp.content, "html.parser")
     except requests.RequestException as e:
-        print(f"    ! Kuupäeva laadimine ebaõnnestus ({e}): {url}")
-        return None, None
+        print(f"    ! Artikli laadimine ebaõnnestus ({e}): {url}")
+        return None, None, ""
+
+    desc_tag = soup.find("meta", attrs={"property": "og:description"}) or soup.find(
+        "meta", attrs={"name": "description"}
+    )
+    description = short_description(desc_tag.get("content") if desc_tag else "", title)
 
     candidates = []
     for attrs in (
@@ -374,10 +424,10 @@ def fetch_article_date(url):
         formatted = _format_iso_date(raw)
         dt = _parse_iso(raw)
         if formatted and dt:
-            return formatted, dt
+            return formatted, dt, description
 
     print(f"    ! Kuupäeva ei leitud artiklilt: {url}")
-    return None, None
+    return None, None, description
 
 
 # ----------------------------------------------------------------------
@@ -395,6 +445,7 @@ SOURCES = [
         "type": "rss",
         "url": "https://anchor.fm/s/10ec2dabc/podcast/rss",
         "filter": unibet_korvpall_filter,
+        "show_description": False,  # kirjelduses on ainult kihlveoreklaam
         "seen_file": os.path.join(SCRIPT_DIR, "seen_ids_unibet.json"),
         "color": 0x5865F2,
     },
@@ -462,6 +513,12 @@ def process_source(source):
     else:
         raise ValueError(f"Tundmatu allika tüüp: {source['type']}")
 
+    if not source.get("show_description", True):
+        for item in items:
+            item["description"] = ""
+    elif items and items[0].get("description"):
+        print(f"    Kirjelduse näide: {items[0]['description']}")
+
     seen, is_first_run = load_seen(source["seen_file"])
 
     if source["type"] == "html":
@@ -475,12 +532,14 @@ def process_source(source):
     new_ones = classify_new(items, seen, is_first_run)
     print(f"    Uusi postitatavaid: {len(new_ones)}")
 
-    # HTML-allika kategoorialehel kuupäeva pole - loeme selle uute artiklite
+    # HTML-allika kategoorialehel kuupäeva ja kirjeldust pole - loeme need artikli
     # enda lehelt (ainult postitatavate kohta).
     if source["type"] == "html":
         for item in new_ones:
             if not item.get("date"):
-                item["date"], item["dt"] = fetch_article_date(item["link"])
+                item["date"], item["dt"], item["description"] = fetch_article_meta(
+                    item["link"], item["title"]
+                )
 
     # Ainult värsked episoodid: vanemad märgitud juba nähtuks.
     now = datetime.now(timezone.utc)
